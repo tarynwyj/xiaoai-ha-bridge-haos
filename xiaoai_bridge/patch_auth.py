@@ -6013,9 +6013,10 @@ replace_exact(
 # 结果，只会把「401 → 换票 → 401」拖成每 5 分钟一次的噪声，因此必须与网络抖动、STS
 # 抖动分开：前者直接给出「需要重新登录」的结论。
 RELOGIN_FATAL_CODES = {70001, 70002, 70016}
-# 致命失败的等待窗口：足够用户看到面板提示并重新扫码，又不至于永不再试（风控解除后
-# 同一份凭据仍可能恢复）。窗口内按片检查凭据文件，用户重新登录后立即重试。
-RELOGIN_FATAL_BACKOFF = 1800
+# 致命失败的等待窗口：被小米拒绝的凭据重试多少次都是同一个结果，30 分钟一次只会
+# 持续打小米。拉长到 6 小时，保留「风控自行解除后仍有机会恢复」的兜底；窗口内按片
+# 检查凭据文件，用户重新扫码后立即重试，不必等满窗口。
+RELOGIN_FATAL_BACKOFF = 21600
 RELOGIN_FATAL_WAIT_SLICE = 60
 
 # 最近一次换票失败的原因，供轮询循环决定「重试」还是「要求重新登录」。
@@ -6332,6 +6333,7 @@ replace_exact(
                                 # 直接写到面板上，并在等待窗口里盯着凭据文件，用户重新
                                 # 登录后立刻重试，不必等满窗口。
                                 log.error("%s", message)
+                                await _notify_login_down(ha, _bridge_session, message, cfg)
                             else:
                                 log.warning("Token 刷新失败，%ss 后重试；若持续失败请重新扫码登录",
                                             relogin_backoff)
@@ -6384,6 +6386,37 @@ _RENEW_FAIL_STREAK = {"count": 0}
 _RENEW_OK_STREAK = {"count": 0}
 _RENEW_NOTIFIED = {"sent": False}
 _REFRESH_INTERVAL_OVERRIDE = {"seconds": 0}
+
+
+async def _notify_login_down(ha, session, message: str, cfg: dict) -> None:
+    \"\"\"掉线告警：HA 侧边栏 + 可选手机推送，一次掉线只发一轮。
+
+    fatal 被拒（70016 等）后，面板橙色字和日志之外没有任何提示，用户可能几天都
+    不知道桥接已经掉线。这里补上主动推送：侧边栏 persistent_notification 兜底，
+    配了 homeassistant.notify_entity 时再推一次手机。恢复成功后由调用方 dismiss
+    并复位 _RENEW_NOTIFIED。
+    \"\"\"
+    if _RENEW_NOTIFIED["sent"]:
+        return
+    try:
+        await ha.call_service(
+            "persistent_notification", "create",
+            {"title": "小爱桥接：小米登录失效",
+             "message": message,
+             "notification_id": "xiaoai_bridge_session"},
+            session)
+    except Exception as exc:  # noqa: BLE001 - 通知失败不影响主流程
+        log.warning("HA 侧边栏通知发送失败 (%s)", type(exc).__name__)
+    notify_entity = str((cfg.get("homeassistant") or {}).get("notify_entity") or "").strip()
+    if notify_entity:
+        try:
+            await ha.call_service(
+                "notify", notify_entity,
+                {"title": "小爱桥接：小米登录失效", "message": message},
+                session)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("手机通知发送失败 (%s)", type(exc).__name__)
+    _RENEW_NOTIFIED["sent"] = True
 
 # micoapi serviceToken 的有效期约 6 小时（签发到首次 401 的观测间隔为整 6 小时）。
 # 续期必须明显早于这一刻，否则每次都是在令牌过期后才换票，登录态完全依赖换票成功率。
@@ -6579,18 +6612,13 @@ replace_exact(
                             # 能用，照搬 401 路径的「已失效」会把可用会话报成掉线。
                             message = _renewal_pending_message(failure)
                         bridge_state["renewal"] = message
-                        if not fatal and _RENEW_FAIL_STREAK["count"] == 3:
-                            # 连续三次换不到票：在 HA 侧边栏留一条，别只靠面板橙色字。
-                            try:
-                                await ha.call_service(
-                                    "persistent_notification", "create",
-                                    {"title": "小爱桥接：小米登录续期连续失败",
-                                     "message": message,
-                                     "notification_id": "xiaoai_bridge_session"},
-                                    _bridge_session)
-                                _RENEW_NOTIFIED["sent"] = True
-                            except Exception as exc:
-                                log.warning("HA 通知发送失败 (%s)", type(exc).__name__)
+                        # 精简短响应往往是「票被轮换/作废」的前兆：连续两次就报，别等
+                        # 第三次——第三次常常已经转成 70016，那时 fatal 分支才会报。
+                        streak_limit = 2 if (failure or {}).get("kind") == "short_response" else 3
+                        if fatal or _RENEW_FAIL_STREAK["count"] >= streak_limit:
+                            # 致命拒绝（70016 等）或连续换不到票：主动推一条，别只靠
+                            # 面板橙色字——掉线静默两天没人知道，就是从「不推送」来的。
+                            await _notify_login_down(ha, _bridge_session, message, cfg)
                         bridge_state["next_refresh_at"] = int(next_refresh_at)
                         if fatal:
                             # 不在这里 sleep：手里的 serviceToken 可能还能用，

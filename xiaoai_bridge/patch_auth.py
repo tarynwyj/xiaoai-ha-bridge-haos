@@ -18,6 +18,46 @@ def replace_exact(label: str, old: str, new: str) -> None:
 
 
 replace_exact(
+    "startup cookie injection must not seed account.xiaomi.com",
+    """        # 注入 cookie 到共享 session
+        cookies_dict = _get_cookie(cfg)
+        if cookies_dict:
+            import yarl
+            from http.cookies import SimpleCookie
+            sc = SimpleCookie()
+            for k, v in cookies_dict.items():
+                try:
+                    sc[k] = v
+                except Exception:
+                    pass
+            for domain in ['account.xiaomi.com', '.mina.mi.com']:
+                _bridge_session.cookie_jar.update_cookies(sc, yarl.URL(f'https://{domain}/'))
+""",
+    """        # 注入 cookie 到共享 session：只写轮询域（mina），不写登录/换票域
+        # account.xiaomi.com。重启恢复时 .mi.token 的 serviceToken 可能已接近过期，
+        # 注入 account 域后换票请求会同时带「旧 serviceToken + passToken」，小米据此
+        # 回 code=0 却不轮换 passToken（假成功）；那张 passToken 会在下一次续期
+        # （约 1 小时后）被 70016 拒掉，表现为「重启后必掉一次」。
+        cookies_dict = _get_cookie(cfg)
+        if cookies_dict:
+            import yarl
+            from http.cookies import SimpleCookie
+            poll_cookies = {k: v for k, v in cookies_dict.items()
+                            if k in ("userId", "serviceToken")}
+            if poll_cookies:
+                sc = SimpleCookie()
+                for k, v in poll_cookies.items():
+                    try:
+                        sc[k] = v
+                    except Exception:
+                        pass
+                for domain in ['mina.mi.com', 'userprofile.mina.mi.com']:
+                    _bridge_session.cookie_jar.update_cookies(sc, yarl.URL(f'https://{domain}/'))
+""",
+)
+
+
+replace_exact(
     "restore complete cached micoapi token",
     """def _set_token(account, cfg: dict):
     \"\"\"从 auth.json 或 cookie 恢复 token（参考 xiaomusic set_token）\"\"\"
@@ -293,6 +333,11 @@ async def _refresh_micoapi_token(account, user_id: str, pass_token: str,
     account.token["passToken"] = adopted["passToken"]
     account.token["pass_token_rotated"] = adopted["rotated"]
     account.token["micoapi"] = (resp["ssecurity"], service_token)
+    # 诊断：换票「成功」（code=0）不等于 passToken 真的轮换了。小米在恢复会话时
+    # 可能回 code=0 却不发新票，这种假成功会在下一次续期（约 1 小时后）以 70016
+    # 暴露，所以把轮换结果写进日志，定位时不用再靠猜。
+    log.info("换票结果: passToken %s（userId=%s）",
+             "已轮换" if adopted["rotated"] else "未轮换", adopted["userId"])
     return service_token
 
 

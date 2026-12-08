@@ -53,6 +53,8 @@ replace_exact(
                         pass
                 for domain in ['mina.mi.com', 'userprofile.mina.mi.com']:
                     _bridge_session.cookie_jar.update_cookies(sc, yarl.URL(f'https://{domain}/'))
+        # 恢复上次续期时落盘的登录域 cookie，让重启后的第一次换票走「续期」分支。
+        _load_session_cookies(_bridge_session)
 """,
 )
 
@@ -6349,6 +6351,8 @@ replace_exact(
             _restore_token(account, snapshot)
             return _refresh_outcome(False, "superseded", message="登录凭据已变化，丢弃旧续期结果")
         saved_ok = _save_refreshed_credentials(account, started, pending)
+        # 会话 cookie 落盘：重启后恢复，让小米把下一次换票当「续期」而不是「恢复会话」。
+        _save_session_cookies(account.session)
         _last_refresh_failure = {}
         outcome = _refresh_outcome(
             True, stage, na=na, devices=devices, saved=saved_ok, rotated=rotated,
@@ -7017,6 +7021,70 @@ replace_exact(
 )
 
 source = source + r"""
+
+# ── 会话 cookie 持久化：重启后让小米把换票当「续期」而不是「恢复会话」 ──
+# 小米用服务端会话状态区分两者：同一 session 换票会轮换 passToken，新 session 换票
+# 只回 code=0 + serviceToken（不轮换），旧票随即作废，1 小时后必 70016。把登录域的
+# CookieJar 落盘并在启动时恢复，给重启后的第一次换票补回会话状态。
+SESSION_COOKIE_PATH = Path("config/.mi.session.json")
+SESSION_COOKIE_DOMAINS = ("account.xiaomi.com", "api2.mina.mi.com")
+# passToken 已保存在 .mi.token，不重复落盘。
+SESSION_COOKIE_SKIP = frozenset({"passToken"})
+
+
+def _save_session_cookies(session) -> None:
+    '''Persist login-domain cookies so a restart resumes the same Xiaomi session.'''
+    try:
+        jar = getattr(session.cookie_jar, "_cookies", None)
+        if not isinstance(jar, dict):
+            return
+        payload: dict = {}
+        for (domain, _path, name), morsel in jar.items():
+            host = str(domain or "").lstrip(".").lower()
+            if host not in SESSION_COOKIE_DOMAINS:
+                continue
+            key = str(name or "")
+            value = getattr(morsel, "value", "")
+            if not key or not value or key in SESSION_COOKIE_SKIP:
+                continue
+            payload.setdefault(host, {})[key] = value
+        if not payload:
+            return
+        tmp = SESSION_COOKIE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        tmp.replace(SESSION_COOKIE_PATH)
+        log.info("已保存会话 cookie: %s",
+                 ", ".join(f"{d}({len(v)})" for d, v in payload.items()))
+    except Exception as exc:
+        log.warning("保存会话 cookie 失败 (%s)", type(exc).__name__)
+
+
+def _load_session_cookies(session) -> None:
+    '''Restore the login-domain cookies saved by _save_session_cookies.'''
+    try:
+        if not SESSION_COOKIE_PATH.exists():
+            return
+        payload = json.loads(SESSION_COOKIE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return
+        import yarl
+        restored = []
+        for domain, values in payload.items():
+            if domain not in SESSION_COOKIE_DOMAINS or not isinstance(values, dict) or not values:
+                continue
+            session.cookie_jar.update_cookies(
+                {str(k): str(v) for k, v in values.items() if str(v)},
+                yarl.URL(f"https://{domain}/"),
+            )
+            restored.append(f"{domain}({len(values)})")
+        if restored:
+            log.info("已恢复会话 cookie: %s", ", ".join(restored))
+    except Exception as exc:
+        log.warning("恢复会话 cookie 失败 (%s)", type(exc).__name__)
 
 # ════════════════ 语音定时任务（中文解析 + 幂等 + 回读校验） ════════════════
 # 这一整块覆盖上游的 _create_ha_automation：同名函数后定义者生效。

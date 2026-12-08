@@ -57,6 +57,8 @@ WANTED_FUNCS = (
     "_restore_token",
     "_relogin_failure_from",
     "_relogin_retry_plan",
+    "_save_session_cookies",
+    "_load_session_cookies",
     "_renewal_pending_message",
     "_refresh_interval_seconds",
     "_token_age_seconds",

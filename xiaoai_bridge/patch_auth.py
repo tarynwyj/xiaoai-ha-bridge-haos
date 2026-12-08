@@ -53,8 +53,6 @@ replace_exact(
                         pass
                 for domain in ['mina.mi.com', 'userprofile.mina.mi.com']:
                     _bridge_session.cookie_jar.update_cookies(sc, yarl.URL(f'https://{domain}/'))
-        # 恢复上次续期时落盘的登录域 cookie，让重启后的第一次换票走「续期」分支。
-        _load_session_cookies(_bridge_session)
 """,
 )
 
@@ -281,10 +279,13 @@ async def _refresh_micoapi_token(account, user_id: str, pass_token: str,
         "passToken": pass_token,
     }
     async def _login_once(session):
+        # 换票统一使用固定移动端 Passport SDK UA（_mi_service_login_verified 在
+        # user_agent="" 时默认采用 OTP_USER_AGENT），避免 MiAccount 每次重启从
+        # fake_useragent 随出 ChromeOS/Firefox 等随机桌面 UA 混搭 sdkVersion=3.9。
         return await _mi_service_login_verified(
             session, "serviceLogin?sid=micoapi&_json=true",
             device_id=device_id, token=account.token,
-            user_agent=str(getattr(account, "now_ua", "") or ""),
+            user_agent="",
         )
 
     session = getattr(account, "session", None)
@@ -300,15 +301,24 @@ async def _refresh_micoapi_token(account, user_id: str, pass_token: str,
     missing = _short(resp)
     if missing and not (resp.get("notificationUrl") or resp.get("qs") or resp.get("_sign")):
         # 长时间运行的轮询会话里残留的账号 Cookie 会让小米回「已登录」的精简响应：
-        # code=0、带 location，却没有 nonce/ssecurity。清掉账号域 Cookie 再问一次，
-        # 仍然精简才判失败——否则每次续期都白撞一次并把退避拉长。
-        try:
-            session.cookie_jar.clear_domain("account.xiaomi.com")
-            session.cookie_jar.clear_domain("api2.mina.mi.com")
-        except Exception:
-            pass
+        # code=0、带 location，却没有 nonce/ssecurity。清掉账号域及 .xiaomi.com 宽域
+        # Cookie 再问一次；若重试直接返回非零错误码（如 70016），必须如实抛出拒绝，
+        # 不能吞掉错误码假装仍是精简响应。
+        for _dom in ("account.xiaomi.com", "xiaomi.com", "api2.mina.mi.com"):
+            try:
+                session.cookie_jar.clear_domain(_dom)
+            except Exception:
+                pass
         retry = await _login_once(session)
-        if retry.get("code") == 0 and not _short(retry):
+        if retry.get("code") != 0:
+            raw_code = retry.get("code", "unknown")
+            try:
+                code = int(raw_code)
+            except (TypeError, ValueError):
+                code = raw_code
+            description = retry.get("description") or retry.get("desc") or "登录验证失败"
+            raise MicoapiLoginRejected(code, description)
+        if not _short(retry):
             resp = retry
             missing = []
 
@@ -2865,13 +2875,10 @@ async def _mi_service_login_verified(session, uri: str, data: dict | None = None
             # older jar entries) are not evidence of a newly issued credential.
             if (uri == "serviceLogin?sid=micoapi&_json=true" and data is None
                     and state.get("passToken") and state.get("userId")
-                    and resp.status == 200 and payload.get("code") == 0
-                    and not payload.get("passToken")):
-                # resp.cookies (SimpleCookie) keeps only one morsel per name, so a
-                # "delete passToken" (Max-Age=0) and a "set passToken" issued in the
-                # same response collide and the deletion often wins. Parse every
-                # Set-Cookie header instead, skip deletions, and accept the domains
-                # Xiaomi actually uses (bare, xiaomi.com, account.xiaomi.com).
+                    and resp.status == 200 and payload.get("code") == 0):
+                # Parse every Set-Cookie header (resp.cookies SimpleCookie keeps only
+                # one morsel per name so a Max-Age=0 deletion can overwrite a fresh
+                # value) and accept Xiaomi's bare, xiaomi.com, account.xiaomi.com domains.
                 from http.cookies import SimpleCookie as _SimpleCookie
                 issued_list = []
                 try:
@@ -2910,12 +2917,49 @@ async def _mi_service_login_verified(session, uri: str, data: dict | None = None
                             return value
                     return ""
 
+                req_pt = str(state.get("passToken") or "").strip()
+                if "passToken" not in payload:
+                    body_pt_state = "absent"
+                else:
+                    body_pt_val = str(payload.get("passToken") or "").strip()
+                    if not body_pt_val:
+                        body_pt_state = "empty"
+                    elif body_pt_val == req_pt:
+                        body_pt_state = "same"
+                    else:
+                        body_pt_state = "new"
+
                 rotated = account_cookie("passToken")
                 cookie_user = account_cookie("userId")
                 issued_names = {_n for _n, _m in issued_list}
-                if (rotated and ("userId" not in issued_names or cookie_user == str(state["userId"]))
+                if not rotated:
+                    cookie_pt_state = "absent"
+                elif rotated == req_pt:
+                    cookie_pt_state = "same"
+                else:
+                    cookie_pt_state = "new"
+
+                pt_cookie_meta = []
+                for _n, _m in issued_list:
+                    if _n in ("passToken", "userId", "serviceToken"):
+                        pt_cookie_meta.append(
+                            f"{_n}(dom={_m['domain'] or '-'},path={_m['path'] or '-'},"
+                            f"ma={_m['max-age'] or '-'},len={len(str(_m.value or ''))})"
+                        )
+                log.info(
+                    "micoapi 换票诊断: keys=%s, body_pt=%s, cookie_pt=%s, set_cookie=%d, auth_cookies=%s",
+                    ",".join(sorted(str(k) for k in payload.keys())),
+                    body_pt_state,
+                    cookie_pt_state,
+                    len(issued_list),
+                    ";".join(pt_cookie_meta) or "none",
+                )
+
+                if (body_pt_state in ("absent", "empty", "same")
+                        and rotated and ("userId" not in issued_names or cookie_user == str(state["userId"]))
                         and str(payload.get("userId") or state["userId"]) == str(state["userId"])):
-                    payload["passToken"] = rotated
+                    if body_pt_state != "same" or rotated != req_pt:
+                        payload["passToken"] = rotated
     except OtpFlowError:
         raise
     except Exception as e:
@@ -6384,8 +6428,6 @@ replace_exact(
             _restore_token(account, snapshot)
             return _refresh_outcome(False, "superseded", message="登录凭据已变化，丢弃旧续期结果")
         saved_ok = _save_refreshed_credentials(account, started, pending)
-        # 会话 cookie 落盘：重启后恢复，让小米把下一次换票当「续期」而不是「恢复会话」。
-        _save_session_cookies(account.session)
         _last_refresh_failure = {}
         outcome = _refresh_outcome(
             True, stage, na=na, devices=devices, saved=saved_ok, rotated=rotated,
@@ -7054,70 +7096,6 @@ replace_exact(
 )
 
 source = source + r"""
-
-# ── 会话 cookie 持久化：重启后让小米把换票当「续期」而不是「恢复会话」 ──
-# 小米用服务端会话状态区分两者：同一 session 换票会轮换 passToken，新 session 换票
-# 只回 code=0 + serviceToken（不轮换），旧票随即作废，1 小时后必 70016。把登录域的
-# CookieJar 落盘并在启动时恢复，给重启后的第一次换票补回会话状态。
-SESSION_COOKIE_PATH = Path("config/.mi.session.json")
-SESSION_COOKIE_DOMAINS = ("account.xiaomi.com", "api2.mina.mi.com")
-# passToken 已保存在 .mi.token，不重复落盘。
-SESSION_COOKIE_SKIP = frozenset({"passToken"})
-
-
-def _save_session_cookies(session) -> None:
-    '''Persist login-domain cookies so a restart resumes the same Xiaomi session.'''
-    try:
-        jar = getattr(session.cookie_jar, "_cookies", None)
-        if not isinstance(jar, dict):
-            return
-        payload: dict = {}
-        for (domain, _path, name), morsel in jar.items():
-            host = str(domain or "").lstrip(".").lower()
-            if host not in SESSION_COOKIE_DOMAINS:
-                continue
-            key = str(name or "")
-            value = getattr(morsel, "value", "")
-            if not key or not value or key in SESSION_COOKIE_SKIP:
-                continue
-            payload.setdefault(host, {})[key] = value
-        if not payload:
-            return
-        tmp = SESSION_COOKIE_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except Exception:
-            pass
-        tmp.replace(SESSION_COOKIE_PATH)
-        log.info("已保存会话 cookie: %s",
-                 ", ".join(f"{d}({len(v)})" for d, v in payload.items()))
-    except Exception as exc:
-        log.warning("保存会话 cookie 失败 (%s)", type(exc).__name__)
-
-
-def _load_session_cookies(session) -> None:
-    '''Restore the login-domain cookies saved by _save_session_cookies.'''
-    try:
-        if not SESSION_COOKIE_PATH.exists():
-            return
-        payload = json.loads(SESSION_COOKIE_PATH.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            return
-        import yarl
-        restored = []
-        for domain, values in payload.items():
-            if domain not in SESSION_COOKIE_DOMAINS or not isinstance(values, dict) or not values:
-                continue
-            session.cookie_jar.update_cookies(
-                {str(k): str(v) for k, v in values.items() if str(v)},
-                yarl.URL(f"https://{domain}/"),
-            )
-            restored.append(f"{domain}({len(values)})")
-        if restored:
-            log.info("已恢复会话 cookie: %s", ", ".join(restored))
-    except Exception as exc:
-        log.warning("恢复会话 cookie 失败 (%s)", type(exc).__name__)
 
 # ════════════════ 语音定时任务（中文解析 + 幂等 + 回读校验） ════════════════
 # 这一整块覆盖上游的 _create_ha_automation：同名函数后定义者生效。

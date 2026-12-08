@@ -86,8 +86,6 @@ WANTED_FUNCS = [
     "_credential_fingerprint",
     "_wait_for_relogin",
     "_notify_login_down",
-    "_save_session_cookies",
-    "_load_session_cookies",
     "_refresh_interval_seconds",
     "_token_age_seconds",
     "_poll_targets",

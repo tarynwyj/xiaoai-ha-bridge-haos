@@ -178,8 +178,6 @@ NEW_ONLY_FUNCTIONS = (
     "_renewal_backoff_seconds",
     "_credential_fingerprint",
     "_wait_for_relogin",
-    "_save_session_cookies",
-    "_load_session_cookies",
     "_refresh_interval_seconds",
     "_token_age_seconds",
     "_poll_targets",

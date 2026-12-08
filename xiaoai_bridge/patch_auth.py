@@ -2867,20 +2867,53 @@ async def _mi_service_login_verified(session, uri: str, data: dict | None = None
                     and state.get("passToken") and state.get("userId")
                     and resp.status == 200 and payload.get("code") == 0
                     and not payload.get("passToken")):
-                issued = getattr(resp, "cookies", {})
+                # resp.cookies (SimpleCookie) keeps only one morsel per name, so a
+                # "delete passToken" (Max-Age=0) and a "set passToken" issued in the
+                # same response collide and the deletion often wins. Parse every
+                # Set-Cookie header instead, skip deletions, and accept the domains
+                # Xiaomi actually uses (bare, xiaomi.com, account.xiaomi.com).
+                from http.cookies import SimpleCookie as _SimpleCookie
+                issued_list = []
+                try:
+                    _raw_headers = resp.headers.getall("Set-Cookie", []) or []
+                except Exception:
+                    _raw_headers = []
+                for _header in _raw_headers:
+                    _jar = _SimpleCookie()
+                    try:
+                        _jar.load(_header)
+                    except Exception:
+                        continue
+                    for _name, _morsel in _jar.items():
+                        issued_list.append((_name, _morsel))
+                if not issued_list:
+                    # Non-aiohttp responses (tests, older stacks) only expose resp.cookies.
+                    _fallback = getattr(resp, "cookies", None)
+                    if hasattr(_fallback, "items"):
+                        for _name, _morsel in _fallback.items():
+                            issued_list.append((_name, _morsel))
+
                 def account_cookie(name):
-                    morsel = issued.get(name)
-                    if morsel is None:
-                        return ""
-                    domain = morsel["domain"].lower().lstrip(".")
-                    path = morsel["path"]
-                    if (morsel["max-age"] == "0" or domain not in ("", "account.xiaomi.com") or
-                            path not in ("", "/", "/pass", "/pass/", "/pass/serviceLogin")):
-                        return ""
-                    return _plausible_credential(morsel.value)
+                    for _name, morsel in issued_list:
+                        if _name != name:
+                            continue
+                        if morsel["max-age"] == "0":
+                            continue
+                        domain = morsel["domain"].lower().lstrip(".")
+                        path = morsel["path"]
+                        if domain not in ("", "xiaomi.com", "account.xiaomi.com"):
+                            continue
+                        if path not in ("", "/", "/pass", "/pass/", "/pass/serviceLogin"):
+                            continue
+                        value = _plausible_credential(morsel.value)
+                        if value:
+                            return value
+                    return ""
+
                 rotated = account_cookie("passToken")
                 cookie_user = account_cookie("userId")
-                if (rotated and ("userId" not in issued or cookie_user == str(state["userId"]))
+                issued_names = {_n for _n, _m in issued_list}
+                if (rotated and ("userId" not in issued_names or cookie_user == str(state["userId"]))
                         and str(payload.get("userId") or state["userId"]) == str(state["userId"])):
                     payload["passToken"] = rotated
     except OtpFlowError:

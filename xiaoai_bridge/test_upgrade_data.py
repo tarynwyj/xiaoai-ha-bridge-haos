@@ -488,6 +488,9 @@ class PatchedApp:
             for node in self.tree.body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
+        # Historical builds have the old inline AI gate, not these helpers.
+        if "_ai_enabled" in functions:
+            wanted.extend(("_ai_enabled", "_ai_connection"))
         missing = [name for name in wanted if name not in functions]
         assert not missing, (
             f"{self.label}: patched bridge.py is missing expected functions: {missing}"

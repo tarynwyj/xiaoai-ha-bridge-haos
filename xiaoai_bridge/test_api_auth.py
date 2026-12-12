@@ -17,6 +17,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -228,6 +229,149 @@ def api_paths(module):
     return paths
 
 
+def check_ai_connection(bridge, client, root):
+    original = read_config(root)
+    endpoint = "http://192.168.1.20:8080"
+    calls = []
+    status, payload = 200, {"data": [{"id": "local"}]}
+
+    class Reply:
+        def __init__(self, code, data):
+            self.status, self.data = code, data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def json(self, **kwargs):
+            return self.data
+
+    class Session(Reply):
+        def __init__(self):
+            super().__init__(None, None)
+
+        def get(self, url, **kwargs):
+            calls.append(("GET", url, kwargs))
+            if url.endswith("/api/states"):
+                return Reply(200, [])
+            assert url.endswith("/v1/models"), url
+            return Reply(status, payload)
+
+        def post(self, url, **kwargs):
+            calls.append(("POST", url, kwargs))
+            assert url == endpoint + "/v1/chat/completions"
+            return Reply(200, {"choices": [{"message": {"content": '{"action":"none"}'}}]})
+
+    def save_ai(settings, enabled=True, scoped=True):
+        config = {"openai": settings, "ai_mode": enabled}
+        request = {"config": config}
+        if scoped:
+            current = client.get("/api/config").json()
+            request.update(section="adv", revision=current["_section_revisions"]["adv"])
+        response = client.post("/api/config", json_body=request, headers=UI_HEADER)
+        assert response.status_code == 200 and response.json()["ok"], response.text
+
+    def probe():
+        response = client.post("/api/ai/status", json_body={}, headers=UI_HEADER)
+        assert response.status_code == 200, response.text
+        return response.json()["state"]
+
+    def probe_form(settings, enabled=True):
+        response = client.post("/api/ai/status", headers=UI_HEADER,
+                               json_body={"openai": settings, "ai_mode": enabled})
+        assert response.status_code == 200, response.text
+        return response.json()["state"]
+
+    def discover():
+        response = client.post("/api/ai/discover", json_body={}, headers=UI_HEADER)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    class Conn:
+        def close(self):
+            pass
+
+    async def reachable(host, port):
+        return (None, Conn())
+
+    local = {"local": True, "api_base": endpoint + "/v1/", "model": "local", "api_key": ""}
+    try:
+        with patch.object(bridge.aiohttp, "ClientSession", Session):
+            assert probe() == "disabled"
+            denied = client.post("/api/ai/status", json_body={})
+            assert denied.status_code == 403
+            # No LAN hint and no saved LAN endpoint yet: nothing to scan.
+            with patch.object(bridge.socket, "gethostbyname", side_effect=OSError):
+                assert client.post("/api/ai/discover", json_body={},
+                                   headers=UI_HEADER).json()["ok"] is False
+            save_ai({**local, "local": False})
+            assert probe() == "missing_key" and not calls
+            save_ai({**local, "api_base": "http://127.0.0.1:8080"})
+            assert probe() == "loopback" and not calls
+            save_ai({**local, "api_base": "https://example.invalid"})
+            assert probe() == "lan_address_required" and not calls
+            save_ai(local)
+            assert probe() == "model_available"
+            assert calls[-1][2]["headers"] == {} and calls[-1][2]["allow_redirects"] is False
+            status = 401
+            assert probe() == "auth_error"
+            status, payload = 200, {"data": [{"id": "different"}]}
+            assert probe() == "model_not_found"
+            status, payload = 200, {}
+            assert probe() == "invalid_response"
+            with patch.object(Session, "get", side_effect=asyncio.TimeoutError):
+                assert probe() == "unreachable"
+            assert asyncio.run(bridge.ai_parse_command("synthetic unrelated sentence")) is None
+            assert calls[-1][0] == "POST" and calls[-1][2]["json"]["model"] == "local"
+            assert calls[-1][2]["headers"] == {} and calls[-1][2]["allow_redirects"] is False
+            save_ai({**local, "api_base": endpoint, "api_key": FAKE_OPENAI_KEY})
+            assert probe() == "invalid_response"
+            assert calls[-1][2]["headers"] == {"Authorization": f"Bearer {FAKE_OPENAI_KEY}"}
+            save_ai({**local, "api_base": "http://192.168.1.21:8080", "api_key": bridge.MASKED_VALUE})
+            assert read_config(root)["openai"]["api_key"] == ""
+            save_ai({**local, "api_key": FAKE_OPENAI_KEY})
+            save_ai({"api_base": "http://192.168.1.22:8080"}, scoped=False)
+            assert read_config(root)["openai"]["api_key"] == ""
+
+            # The panel tests the values currently in the form, not the saved ones.
+            save_ai(local)
+            status, payload = 200, {"data": [{"id": "local"}]}
+            assert probe_form({**local, "api_base": "http://127.0.0.1:8080"}) == "loopback"
+            assert probe_form({**local, "ai_base": "x", "api_base": "http://192.168.1.30:8080"}) == "model_available"
+            assert read_config(root)["openai"]["api_base"] == local["api_base"]
+            assert calls[-1][1] == "http://192.168.1.30:8080/v1/models"
+            assert probe_form({**local, "model": "other"}) == "model_not_found"
+            assert probe_form(local, enabled=False) == "disabled"
+
+            # Auto-discovery is limited to the Home Assistant subnet and only
+            # reports services whose /v1/models lists at least one model.
+            hosts = bridge._ai_scan_hosts({"homeassistant": {"url": "http://192.168.1.64:80"}})
+            assert len(hosts) == 254 and "192.168.1.20" in hosts
+            # The browser's own address picks the range; docker bridges never do.
+            assert bridge._ai_scan_hosts({"homeassistant": {"url": ""}},
+                                         "192.168.1.181")[0] == "192.168.1.1"
+            assert bridge._ai_scan_hosts({"homeassistant": {"url": ""}}, "172.30.33.2") == []
+            assert bridge._ai_scan_hosts({"homeassistant": {"url": ""}}, "10.1.2.3", "10.1.2.4") \
+                == [f"10.1.2.{n}" for n in range(1, 255)]
+            with patch.object(bridge, "_ai_scan_hosts", lambda cfg, *hints: ["192.168.1.20"]), \
+                    patch.object(bridge.aiohttp, "ClientSession", Session), \
+                    patch.object(bridge.asyncio, "open_connection", reachable):
+                found = discover()
+            assert found["ok"] and found["hosts"] == 1 and found["found"], found
+            assert found["found"][0]["base_url"].startswith("http://192.168.1.20:")
+            assert found["found"][0]["models"] == ["local"]
+            status, payload = 200, {"data": []}
+            with patch.object(bridge, "_ai_scan_hosts", lambda cfg, *hints: ["192.168.1.20"]), \
+                    patch.object(bridge.aiohttp, "ClientSession", Session), \
+                    patch.object(bridge.asyncio, "open_connection", reachable):
+                assert discover()["found"] == []
+            status, payload = 200, {"data": [{"id": "local"}]}
+    finally:
+        bridge.save_config(original)
+
+
 def main():
     results = []
 
@@ -359,6 +503,9 @@ def main():
         assert saved["xiaomi"]["cookie_text"] == FAKE_COOKIE, "masked save must keep the cookie"
         assert saved["homeassistant"]["token"] == FAKE_HA_TOKEN
         ok("cross-site POST is rejected (403) while same-origin save keeps secrets")
+
+        check_ai_connection(bridge, client, root)
+        ok("AI probe, keyless LAN inference and saved key isolation work through the built bridge")
 
         # ── scoped config saves must preserve changes from another tab ──
         alias_saved = client.post(

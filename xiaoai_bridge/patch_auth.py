@@ -18,6 +18,46 @@ def replace_exact(label: str, old: str, new: str) -> None:
 
 
 replace_exact(
+    "startup cookie injection must not seed account.xiaomi.com",
+    """        # 注入 cookie 到共享 session
+        cookies_dict = _get_cookie(cfg)
+        if cookies_dict:
+            import yarl
+            from http.cookies import SimpleCookie
+            sc = SimpleCookie()
+            for k, v in cookies_dict.items():
+                try:
+                    sc[k] = v
+                except Exception:
+                    pass
+            for domain in ['account.xiaomi.com', '.mina.mi.com']:
+                _bridge_session.cookie_jar.update_cookies(sc, yarl.URL(f'https://{domain}/'))
+""",
+    """        # 注入 cookie 到共享 session：只写轮询域（mina），不写登录/换票域
+        # account.xiaomi.com。重启恢复时 .mi.token 的 serviceToken 可能已接近过期，
+        # 注入 account 域后换票请求会同时带「旧 serviceToken + passToken」，小米据此
+        # 回 code=0 却不轮换 passToken（假成功）；那张 passToken 会在下一次续期
+        # （约 1 小时后）被 70016 拒掉，表现为「重启后必掉一次」。
+        cookies_dict = _get_cookie(cfg)
+        if cookies_dict:
+            import yarl
+            from http.cookies import SimpleCookie
+            poll_cookies = {k: v for k, v in cookies_dict.items()
+                            if k in ("userId", "serviceToken")}
+            if poll_cookies:
+                sc = SimpleCookie()
+                for k, v in poll_cookies.items():
+                    try:
+                        sc[k] = v
+                    except Exception:
+                        pass
+                for domain in ['mina.mi.com', 'userprofile.mina.mi.com']:
+                    _bridge_session.cookie_jar.update_cookies(sc, yarl.URL(f'https://{domain}/'))
+""",
+)
+
+
+replace_exact(
     "restore complete cached micoapi token",
     """def _set_token(account, cfg: dict):
     \"\"\"从 auth.json 或 cookie 恢复 token（参考 xiaomusic set_token）\"\"\"
@@ -239,10 +279,13 @@ async def _refresh_micoapi_token(account, user_id: str, pass_token: str,
         "passToken": pass_token,
     }
     async def _login_once(session):
+        # 换票统一使用固定移动端 Passport SDK UA（_mi_service_login_verified 在
+        # user_agent="" 时默认采用 OTP_USER_AGENT），避免 MiAccount 每次重启从
+        # fake_useragent 随出 ChromeOS/Firefox 等随机桌面 UA 混搭 sdkVersion=3.9。
         return await _mi_service_login_verified(
             session, "serviceLogin?sid=micoapi&_json=true",
             device_id=device_id, token=account.token,
-            user_agent=str(getattr(account, "now_ua", "") or ""),
+            user_agent="",
         )
 
     session = getattr(account, "session", None)
@@ -258,15 +301,24 @@ async def _refresh_micoapi_token(account, user_id: str, pass_token: str,
     missing = _short(resp)
     if missing and not (resp.get("notificationUrl") or resp.get("qs") or resp.get("_sign")):
         # 长时间运行的轮询会话里残留的账号 Cookie 会让小米回「已登录」的精简响应：
-        # code=0、带 location，却没有 nonce/ssecurity。清掉账号域 Cookie 再问一次，
-        # 仍然精简才判失败——否则每次续期都白撞一次并把退避拉长。
-        try:
-            session.cookie_jar.clear_domain("account.xiaomi.com")
-            session.cookie_jar.clear_domain("api2.mina.mi.com")
-        except Exception:
-            pass
+        # code=0、带 location，却没有 nonce/ssecurity。清掉账号域及 .xiaomi.com 宽域
+        # Cookie 再问一次；若重试直接返回非零错误码（如 70016），必须如实抛出拒绝，
+        # 不能吞掉错误码假装仍是精简响应。
+        for _dom in ("account.xiaomi.com", "xiaomi.com", "api2.mina.mi.com"):
+            try:
+                session.cookie_jar.clear_domain(_dom)
+            except Exception:
+                pass
         retry = await _login_once(session)
-        if retry.get("code") == 0 and not _short(retry):
+        if retry.get("code") != 0:
+            raw_code = retry.get("code", "unknown")
+            try:
+                code = int(raw_code)
+            except (TypeError, ValueError):
+                code = raw_code
+            description = retry.get("description") or retry.get("desc") or "登录验证失败"
+            raise MicoapiLoginRejected(code, description)
+        if not _short(retry):
             resp = retry
             missing = []
 
@@ -293,6 +345,11 @@ async def _refresh_micoapi_token(account, user_id: str, pass_token: str,
     account.token["passToken"] = adopted["passToken"]
     account.token["pass_token_rotated"] = adopted["rotated"]
     account.token["micoapi"] = (resp["ssecurity"], service_token)
+    # 诊断：换票「成功」（code=0）不等于 passToken 真的轮换了。小米在恢复会话时
+    # 可能回 code=0 却不发新票，这种假成功会在下一次续期（约 1 小时后）以 70016
+    # 暴露，所以把轮换结果写进日志，定位时不用再靠猜。
+    log.info("换票结果: passToken %s（userId=%s）",
+             "已轮换" if adopted["rotated"] else "未轮换", adopted["userId"])
     return service_token
 
 
@@ -2818,24 +2875,91 @@ async def _mi_service_login_verified(session, uri: str, data: dict | None = None
             # older jar entries) are not evidence of a newly issued credential.
             if (uri == "serviceLogin?sid=micoapi&_json=true" and data is None
                     and state.get("passToken") and state.get("userId")
-                    and resp.status == 200 and payload.get("code") == 0
-                    and not payload.get("passToken")):
-                issued = getattr(resp, "cookies", {})
+                    and resp.status == 200 and payload.get("code") == 0):
+                # Parse every Set-Cookie header (resp.cookies SimpleCookie keeps only
+                # one morsel per name so a Max-Age=0 deletion can overwrite a fresh
+                # value) and accept Xiaomi's bare, xiaomi.com, account.xiaomi.com domains.
+                from http.cookies import SimpleCookie as _SimpleCookie
+                issued_list = []
+                try:
+                    _raw_headers = resp.headers.getall("Set-Cookie", []) or []
+                except Exception:
+                    _raw_headers = []
+                for _header in _raw_headers:
+                    _jar = _SimpleCookie()
+                    try:
+                        _jar.load(_header)
+                    except Exception:
+                        continue
+                    for _name, _morsel in _jar.items():
+                        issued_list.append((_name, _morsel))
+                if not issued_list:
+                    # Non-aiohttp responses (tests, older stacks) only expose resp.cookies.
+                    _fallback = getattr(resp, "cookies", None)
+                    if hasattr(_fallback, "items"):
+                        for _name, _morsel in _fallback.items():
+                            issued_list.append((_name, _morsel))
+
                 def account_cookie(name):
-                    morsel = issued.get(name)
-                    if morsel is None:
-                        return ""
-                    domain = morsel["domain"].lower().lstrip(".")
-                    path = morsel["path"]
-                    if (morsel["max-age"] == "0" or domain not in ("", "account.xiaomi.com") or
-                            path not in ("", "/", "/pass", "/pass/", "/pass/serviceLogin")):
-                        return ""
-                    return _plausible_credential(morsel.value)
+                    for _name, morsel in issued_list:
+                        if _name != name:
+                            continue
+                        if morsel["max-age"] == "0":
+                            continue
+                        domain = morsel["domain"].lower().lstrip(".")
+                        path = morsel["path"]
+                        if domain not in ("", "xiaomi.com", "account.xiaomi.com"):
+                            continue
+                        if path not in ("", "/", "/pass", "/pass/", "/pass/serviceLogin"):
+                            continue
+                        value = _plausible_credential(morsel.value)
+                        if value:
+                            return value
+                    return ""
+
+                req_pt = str(state.get("passToken") or "").strip()
+                if "passToken" not in payload:
+                    body_pt_state = "absent"
+                else:
+                    body_pt_val = str(payload.get("passToken") or "").strip()
+                    if not body_pt_val:
+                        body_pt_state = "empty"
+                    elif body_pt_val == req_pt:
+                        body_pt_state = "same"
+                    else:
+                        body_pt_state = "new"
+
                 rotated = account_cookie("passToken")
                 cookie_user = account_cookie("userId")
-                if (rotated and ("userId" not in issued or cookie_user == str(state["userId"]))
+                issued_names = {_n for _n, _m in issued_list}
+                if not rotated:
+                    cookie_pt_state = "absent"
+                elif rotated == req_pt:
+                    cookie_pt_state = "same"
+                else:
+                    cookie_pt_state = "new"
+
+                pt_cookie_meta = []
+                for _n, _m in issued_list:
+                    if _n in ("passToken", "userId", "serviceToken"):
+                        pt_cookie_meta.append(
+                            f"{_n}(dom={_m['domain'] or '-'},path={_m['path'] or '-'},"
+                            f"ma={_m['max-age'] or '-'},len={len(str(_m.value or ''))})"
+                        )
+                log.info(
+                    "micoapi 换票诊断: keys=%s, body_pt=%s, cookie_pt=%s, set_cookie=%d, auth_cookies=%s",
+                    ",".join(sorted(str(k) for k in payload.keys())),
+                    body_pt_state,
+                    cookie_pt_state,
+                    len(issued_list),
+                    ";".join(pt_cookie_meta) or "none",
+                )
+
+                if (body_pt_state in ("absent", "empty", "same")
+                        and rotated and ("userId" not in issued_names or cookie_user == str(state["userId"]))
                         and str(payload.get("userId") or state["userId"]) == str(state["userId"])):
-                    payload["passToken"] = rotated
+                    if body_pt_state != "same" or rotated != req_pt:
+                        payload["passToken"] = rotated
     except OtpFlowError:
         raise
     except Exception as e:
@@ -6013,9 +6137,10 @@ replace_exact(
 # 结果，只会把「401 → 换票 → 401」拖成每 5 分钟一次的噪声，因此必须与网络抖动、STS
 # 抖动分开：前者直接给出「需要重新登录」的结论。
 RELOGIN_FATAL_CODES = {70001, 70002, 70016}
-# 致命失败的等待窗口：足够用户看到面板提示并重新扫码，又不至于永不再试（风控解除后
-# 同一份凭据仍可能恢复）。窗口内按片检查凭据文件，用户重新登录后立即重试。
-RELOGIN_FATAL_BACKOFF = 1800
+# 致命失败的等待窗口：被小米拒绝的凭据重试多少次都是同一个结果，30 分钟一次只会
+# 持续打小米。拉长到 6 小时，保留「风控自行解除后仍有机会恢复」的兜底；窗口内按片
+# 检查凭据文件，用户重新扫码后立即重试，不必等满窗口。
+RELOGIN_FATAL_BACKOFF = 21600
 RELOGIN_FATAL_WAIT_SLICE = 60
 
 # 最近一次换票失败的原因，供轮询循环决定「重试」还是「要求重新登录」。
@@ -6332,6 +6457,7 @@ replace_exact(
                                 # 直接写到面板上，并在等待窗口里盯着凭据文件，用户重新
                                 # 登录后立刻重试，不必等满窗口。
                                 log.error("%s", message)
+                                await _notify_login_down(ha, _bridge_session, message, cfg)
                             else:
                                 log.warning("Token 刷新失败，%ss 后重试；若持续失败请重新扫码登录",
                                             relogin_backoff)
@@ -6384,6 +6510,37 @@ _RENEW_FAIL_STREAK = {"count": 0}
 _RENEW_OK_STREAK = {"count": 0}
 _RENEW_NOTIFIED = {"sent": False}
 _REFRESH_INTERVAL_OVERRIDE = {"seconds": 0}
+
+
+async def _notify_login_down(ha, session, message: str, cfg: dict) -> None:
+    \"\"\"掉线告警：HA 侧边栏 + 可选手机推送，一次掉线只发一轮。
+
+    fatal 被拒（70016 等）后，面板橙色字和日志之外没有任何提示，用户可能几天都
+    不知道桥接已经掉线。这里补上主动推送：侧边栏 persistent_notification 兜底，
+    配了 homeassistant.notify_entity 时再推一次手机。恢复成功后由调用方 dismiss
+    并复位 _RENEW_NOTIFIED。
+    \"\"\"
+    if _RENEW_NOTIFIED["sent"]:
+        return
+    try:
+        await ha.call_service(
+            "persistent_notification", "create",
+            {"title": "小爱桥接：小米登录失效",
+             "message": message,
+             "notification_id": "xiaoai_bridge_session"},
+            session)
+    except Exception as exc:  # noqa: BLE001 - 通知失败不影响主流程
+        log.warning("HA 侧边栏通知发送失败 (%s)", type(exc).__name__)
+    notify_entity = str((cfg.get("homeassistant") or {}).get("notify_entity") or "").strip()
+    if notify_entity:
+        try:
+            await ha.call_service(
+                "notify", notify_entity,
+                {"title": "小爱桥接：小米登录失效", "message": message},
+                session)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("手机通知发送失败 (%s)", type(exc).__name__)
+    _RENEW_NOTIFIED["sent"] = True
 
 # micoapi serviceToken 的有效期约 6 小时（签发到首次 401 的观测间隔为整 6 小时）。
 # 续期必须明显早于这一刻，否则每次都是在令牌过期后才换票，登录态完全依赖换票成功率。
@@ -6579,18 +6736,13 @@ replace_exact(
                             # 能用，照搬 401 路径的「已失效」会把可用会话报成掉线。
                             message = _renewal_pending_message(failure)
                         bridge_state["renewal"] = message
-                        if not fatal and _RENEW_FAIL_STREAK["count"] == 3:
-                            # 连续三次换不到票：在 HA 侧边栏留一条，别只靠面板橙色字。
-                            try:
-                                await ha.call_service(
-                                    "persistent_notification", "create",
-                                    {"title": "小爱桥接：小米登录续期连续失败",
-                                     "message": message,
-                                     "notification_id": "xiaoai_bridge_session"},
-                                    _bridge_session)
-                                _RENEW_NOTIFIED["sent"] = True
-                            except Exception as exc:
-                                log.warning("HA 通知发送失败 (%s)", type(exc).__name__)
+                        # 精简短响应往往是「票被轮换/作废」的前兆：连续两次就报，别等
+                        # 第三次——第三次常常已经转成 70016，那时 fatal 分支才会报。
+                        streak_limit = 2 if (failure or {}).get("kind") == "short_response" else 3
+                        if fatal or _RENEW_FAIL_STREAK["count"] >= streak_limit:
+                            # 致命拒绝（70016 等）或连续换不到票：主动推一条，别只靠
+                            # 面板橙色字——掉线静默两天没人知道，就是从「不推送」来的。
+                            await _notify_login_down(ha, _bridge_session, message, cfg)
                         bridge_state["next_refresh_at"] = int(next_refresh_at)
                         if fatal:
                             # 不在这里 sleep：手里的 serviceToken 可能还能用，
@@ -7997,6 +8149,321 @@ replace_exact(
                     (getattr(account, "token", None) or {}).get("userId") or "")
             else:
                 log.warning("未发现小爱音箱设备")''',
+)
+
+# Use the same configuration and URL normalization for the health check and
+# for actual inference. Only the explicit LAN provider may omit a key.
+# Appended at the end of the module: these helpers resolve their names at call
+# time, and appending keeps the edit clear of the renewal code that hotfixes
+# rewrite on top of the released tag.
+_AI_HELPERS = '''import socket
+
+
+def _ai_connection(cfg, settings=None):
+    from ipaddress import ip_address, ip_network
+    from urllib.parse import urlsplit, urlunsplit
+
+    if settings is None:
+        settings = cfg.get("openai")
+    settings = settings if isinstance(settings, dict) else {}
+    local = settings.get("local") is True
+    key = str(settings.get("api_key") or "").strip()
+    model = str(settings.get("model") or ("" if local else "gpt-4o-mini")).strip()
+    raw = str(settings.get("api_base", "" if local else "https://api.openai.com") or "").strip()
+    if not raw or not model:
+        return "missing_config", "", model, key
+    try:
+        url = urlsplit(raw)
+        host = url.hostname
+        port = url.port
+        if (url.scheme not in ("http", "https") or not host or url.username is not None
+                or url.password is not None or url.query or url.fragment or port == 0
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw)
+                or chr(92) in raw or "%" in host):
+            return "invalid_url", "", model, key
+        try:
+            address = ip_address(host)
+        except ValueError:
+            address = None
+        if host.rstrip(".") == "localhost" or (address and address.is_loopback):
+            return "loopback", "", model, key
+        if local and not (address and any(address in ip_network(net) for net in
+                         ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))):
+            return "lan_address_required", "", model, key
+        path = url.path.rstrip("/")
+        if path.endswith("/chat/completions"):
+            return "invalid_url", "", model, key
+        if not path.endswith("/v1"):
+            path += "/v1"
+        base = urlunsplit((url.scheme, url.netloc, path, "", ""))
+    except ValueError:
+        return "invalid_url", "", model, key
+    if not local and not key:
+        return "missing_key", base, model, key
+    return "configured", base, model, key
+
+
+def _ai_enabled(cfg):
+    return bool(cfg.get("ai_mode")) and _ai_connection(cfg)[0] == "configured"
+
+
+class AiProbeRequest(BaseModel):
+    """Optional unsaved form values, so the panel can test before saving."""
+
+    openai: dict | None = None
+    ai_mode: bool | None = None
+
+
+def _ai_probe_settings(req):
+    cfg = load_config()
+    saved = cfg.get("openai") if isinstance(cfg.get("openai"), dict) else {}
+    merged = dict(saved)
+    enabled = bool(cfg.get("ai_mode"))
+    if req is None:
+        return {"ai_mode": enabled, "openai": merged}
+    incoming = req.openai if isinstance(req.openai, dict) else None
+    if incoming is not None:
+        merged.update(incoming)
+        same_endpoint = (merged.get("api_base") == saved.get("api_base")
+                         and (merged.get("local") is True) == (saved.get("local") is True))
+        if merged.get("api_key") in (None, "", MASKED_VALUE):
+            # A blank or masked key only reuses the stored one on the same endpoint.
+            merged["api_key"] = saved.get("api_key", "") if same_endpoint else ""
+    if req.ai_mode is not None:
+        enabled = bool(req.ai_mode)
+    return {"ai_mode": enabled, "openai": merged}
+
+
+async def _ai_probe(base, model, key):
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(base + "/models", headers=headers, allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=4)) as response:
+                if response.status in (401, 403):
+                    return {"state": "auth_error"}
+                if response.status != 200:
+                    return {"state": "http_error", "http_status": response.status}
+                payload = await response.json(content_type=None)
+                models = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(models, list):
+                    return {"state": "invalid_response"}
+                if not any(isinstance(item, dict) and item.get("id") == model for item in models):
+                    return {"state": "model_not_found"}
+                return {"state": "model_available"}
+    except (aiohttp.ContentTypeError, ValueError):
+        return {"state": "invalid_response"}
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return {"state": "unreachable"}
+
+
+@app.post("/api/ai/status")
+async def check_ai_status(req: AiProbeRequest | None = None):
+    cfg = _ai_probe_settings(req)
+    if not cfg["ai_mode"]:
+        return {"state": "disabled"}
+    state, base, model, key = _ai_connection(cfg)
+    if state != "configured":
+        return {"state": state}
+    return await _ai_probe(base, model, key)
+
+
+# The add-on sits on a 172.30.x docker bridge, so its own address never reveals
+# the home LAN. The scan range therefore comes from the caller (the browser that
+# clicked the button), the saved endpoint, or the Home Assistant address.
+_AI_SCAN_PORTS = (8091, 8080, 8000, 8001, 1234, 11434, 5000, 5001)
+
+
+def _ai_private_subnets(*addresses):
+    from ipaddress import ip_address, ip_network
+
+    subnets = []
+    for raw in addresses:
+        try:
+            address = ip_address(str(raw or "").strip())
+        except ValueError:
+            continue
+        if address.is_loopback or address.is_link_local or not address.is_private:
+            continue
+        if str(address).startswith("172.30."):
+            # Supervisor's own docker bridges, never the user's LAN.
+            continue
+        network = ip_network(f"{address}/24", strict=False)
+        if network not in subnets:
+            subnets.append(network)
+    return subnets[:2]
+
+
+def _ai_scan_hosts(cfg, *hints):
+    from urllib.parse import urlsplit
+
+    saved = str((cfg.get("openai") or {}).get("api_base") or "")
+    ha_url = str((cfg.get("homeassistant") or {}).get("url") or "")
+    candidates = list(hints)
+    candidates.append(urlsplit(saved).hostname if saved else "")
+    ha_host = urlsplit(ha_url).hostname or ""
+    candidates.append(ha_host)
+    if ha_host:
+        try:
+            candidates.append(socket.gethostbyname(ha_host))
+        except OSError:
+            pass
+    return [str(item) for network in _ai_private_subnets(*candidates)
+            for item in network.hosts()]
+
+
+@app.post("/api/ai/discover")
+async def discover_ai_models(request: Request):
+    cfg = load_config()
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    caller = request.client.host if request.client else ""
+    hosts = _ai_scan_hosts(cfg, forwarded, caller)
+    if not hosts:
+        return {"ok": False,
+                "msg": "无法从当前访问地址确定局域网网段；请用局域网内的浏览器打开面板，或先填写一次模型地址"}
+    started = time.monotonic()
+    found = []
+    gate = asyncio.Semaphore(128)
+
+    async def reachable(host, port):
+        async with gate:
+            try:
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port), timeout=0.4)
+            except (OSError, asyncio.TimeoutError):
+                return False
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return True
+
+    async def probe(session, host, port):
+        if not await reachable(host, port):
+            return
+        base = f"http://{host}:{port}/v1"
+        try:
+            async with session.get(base + "/models", allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=2)) as response:
+                if response.status != 200:
+                    return
+                payload = await response.json(content_type=None)
+        except Exception:
+            return
+        models = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(models, list):
+            return
+        ids = [str(item.get("id")) for item in models
+               if isinstance(item, dict) and item.get("id")]
+        if ids:
+            found.append({"base_url": base, "host": host, "port": port, "models": ids})
+
+    async with aiohttp.ClientSession() as session:
+        for ports in ((8091, 8080), _AI_SCAN_PORTS):
+            if found:
+                break
+            await asyncio.gather(*(probe(session, host, port)
+                                   for host in hosts for port in ports))
+    return {"ok": True, "found": found, "hosts": len(hosts),
+            "seconds": round(time.monotonic() - started, 1)}'''
+source += "\n\n" + _AI_HELPERS + "\n\n"
+replace_exact(
+    "AI fallback in the voice decision path",
+    'if not action and cfg.get("ai_mode") and cfg.get("openai", {}).get("api_key"):',
+    'if not action and _ai_enabled(load_config()):',
+)
+replace_exact(
+    "AI fallback in rule testing",
+    'if cfg.get("ai_mode") and cfg.get("openai", {}).get("api_key"):',
+    'if _ai_enabled(cfg):',
+)
+replace_exact(
+    "model inference uses validated settings",
+    '''    oai_cfg = cfg.get("openai", {})
+    api_key = oai_cfg.get("api_key", "")
+    if not api_key:
+        return None''',
+    '''    state, api_base, model, api_key = _ai_connection(cfg)
+    if not cfg.get("ai_mode") or state != "configured":
+        return None''',
+)
+replace_exact(
+    "use the model from shared connection settings",
+    '    model = oai_cfg.get("model", "gpt-4o-mini")\n',
+    '',
+)
+replace_exact(
+    "AI requests use the normalized URL exactly once and never follow redirects",
+    '''        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        api_base = oai_cfg.get("api_base", "https://api.openai.com").rstrip("/")
+        async with aiohttp.ClientSession() as s:
+            async with s.post(f"{api_base}/v1/chat/completions",
+                              json=payload, headers=headers,
+                              timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    body = await r.text()
+                    log.warning("AI API 返回 %s: %s", r.status, body[:300])
+                    return None
+                data = await r.json()''',
+    '''        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        # 本地模型常先写一段分析再下结论，800 token 内可能连 JSON 都没写到。
+        # 先要 JSON 语法约束（llama-server / OpenAI 兼容服务都支持），服务端
+        # 不认这个字段时再退回纯文本；请求地址只出现一次，不跟随重定向。
+        if local_service:
+            payload["max_tokens"] = 1200
+        attempts = [dict(payload, response_format={"type": "json_object"})] \
+            if local_service else []
+        attempts.append(payload)
+        data = None
+        for body in attempts:
+            async with aiohttp.ClientSession() as s:
+                async with s.post(f"{api_base}/chat/completions", json=body, headers=headers,
+                                  allow_redirects=False,
+                                  timeout=aiohttp.ClientTimeout(total=ai_timeout)) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        break
+                    log.warning("AI API 返回 HTTP %s", r.status)
+        if data is None:
+            return None''',
+)
+replace_exact(
+    "a local model gets a longer budget than a hosted one",
+    '''    state, api_base, model, api_key = _ai_connection(cfg)
+    if not cfg.get("ai_mode") or state != "configured":
+        return None''',
+    '''    state, api_base, model, api_key = _ai_connection(cfg)
+    if not cfg.get("ai_mode") or state != "configured":
+        return None
+    # A LAN model pre-fills a long prompt on the user's own GPU; 15s used to cut
+    # it off mid-answer and surface as an empty "AI 解析失败".
+    local_service = (cfg.get("openai") or {}).get("local") is True
+    ai_timeout = 90 if local_service else 20''',
+)
+replace_exact(
+    "name the failure instead of an empty message",
+    '''        log.warning("AI 解析失败: %s, content was: %s", e, content[:200] if 'content' in dir() else 'N/A')''',
+    '''        reason = "请求超时" if isinstance(e, asyncio.TimeoutError) else (str(e) or type(e).__name__)
+        log.warning("AI 解析失败: %s, content was: %s", reason,
+                    content[:200] if 'content' in dir() else 'N/A')''',
+)
+replace_exact(
+    "bind the saved AI key to its endpoint, including partial legacy saves",
+    '''    if cfg.get("openai", {}).get("api_key") == masked:
+        cfg["openai"]["api_key"] = existing.get("openai", {}).get("api_key", "")''',
+    '''    if "openai" in incoming and not isinstance(cfg.get("openai"), dict):
+        return JSONResponse({"ok": False, "msg": "AI 配置必须是对象"}, status_code=422)
+    if isinstance(incoming.get("openai"), dict) and (section is None or section == "adv"):
+        new_ai = cfg["openai"]
+        old_ai = existing.get("openai") or {}
+        same_endpoint = (new_ai.get("api_base") == old_ai.get("api_base")
+                         and (new_ai.get("local") is True) == (old_ai.get("local") is True))
+        submitted_key = incoming["openai"].get("api_key")
+        if submitted_key is None or submitted_key == masked:
+            new_ai["api_key"] = old_ai.get("api_key", "") if same_endpoint else ""''',
 )
 
 import ast

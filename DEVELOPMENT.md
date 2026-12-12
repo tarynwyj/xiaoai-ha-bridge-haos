@@ -38,6 +38,18 @@ xiaoai_bridge/
 构建输入固定为上游 commit `e4c82d4b4e872ff5d02d1baec089a6b4ad36734a`
 （`Dockerfile` 与 `.github/workflows/*.yml` 里的 `UPSTREAM_REF`）。
 
+```
+tools/host-relay/
+├── relay.py                    # 模型电脑上的端口转发（回环 → 局域网，白名单）
+├── start_relay_if_needed.bat   # 无窗口启动 + 单实例守卫
+└── stop_relay.bat              # 按端口结束
+```
+
+`tools/` 不属于加载项镜像，也不参与 `xiaoai_bridge/` 的构建（Dockerfile 只从
+`xiaoai_bridge/` 取文件）。它是「模型跑在另一台电脑」时的配套：加载项容器够不到
+只监听 `127.0.0.1` 的模型服务，而 `--cors-origins localhost` 还会按 Host 拒绝跨源请求。
+细节见 `tools/host-relay/README.md`。
+
 ## 2. 补丁机制
 
 上游代码不可改，所有改动都通过字符串替换打进去：
@@ -169,3 +181,15 @@ Dockerfile 将这两个文件放入 `/usr/share/licenses/xiaoai-ha-bridge-haos/`
 本仓库维护者有权许可的原创部分采用自定义非商业许可，上游部分保留其 MIT 声明；
 文档和镜像元数据不得将整个项目标为 MIT 或 OSI 开源软件。
 商业授权与分成须另行签署协议，仓库内不预设比例；新许可不追溯撤销先前有效授权。
+
+## 8. 改动归属
+
+改代码只改本仓库，别在别处另存一份：
+
+- 加载项行为 → `xiaoai_bridge/patch_auth.py`、`patch_web.py` 与其测试；
+- 用户文档 → `docs/`（`xiaoai_bridge/DOCS.md` 是加载项界面用的副本，须同步）；
+- 宿主机配套（模型端口转发）→ `tools/host-relay/`；
+- HAOS 上 `docker cp` 热装的文件是**产物**，不进 git，重建口径见第 3 节；部署后用 sha256 与重建产物比对，不靠文件名或时间猜。
+- 构建产物不进仓库目录：在仓库外的临时目录里做，完成即部署或并库，然后把那一轮删掉。
+
+「模型跑在另一台电脑」的接线、部署哈希、回滚目录这类**机器相关信息**留在本地工作区，不入库——本仓库是公开仓库。

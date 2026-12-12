@@ -2141,6 +2141,148 @@ replace_exact(
 """,
 )
 
+replace_exact(
+    "offer explicit local AI mode",
+    '<option value="custom">自定义</option></select></div>\n            <div class="field" id="ai-base-field">',
+    '<option value="local">本地 AI（局域网）</option><option value="custom">自定义</option></select></div>\n            <div class="field" id="ai-base-field">',
+)
+replace_exact(
+    "AI connection status and on-demand probe",
+    '<div style="font-size:12px;color:var(--txt-muted);margin-bottom:10px">开启后未匹配指令由 AI 解析</div>',
+    '''<div style="font-size:12px;color:var(--txt-muted);margin-bottom:10px">开启后未匹配指令由 AI 解析</div>
+          <div id="ai-connection-status" role="status" aria-live="polite" class="alert warn show">正在读取 AI 配置…</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <button id="ai-check-btn" class="btn" type="button" onclick="checkAIConnection()">检测当前连接</button>
+            <button id="ai-discover-btn" class="btn" type="button" onclick="discoverAIModels()">自动检测局域网模型</button>
+          </div>
+          <div id="ai-discover-results" style="display:flex;flex-direction:column;gap:6px"></div>''',
+)
+replace_exact(
+    "populate the AI form without overwriting saved model names",
+    '''  const oai=cfg.openai||{};safeSet('adv-ai-key',oai.api_key||'');safeSet('adv-ai-model',oai.model||'gpt-4o-mini');
+  const base=oai.api_base||'https://api.openai.com';safeSet('adv-ai-base',base);
+  const sel=document.getElementById('adv-ai-provider');const known={'https://api.openai.com':0,'https://api.deepseek.com':1,'https://api.siliconflow.cn':2};
+  sel.selectedIndex=known[base]!==undefined?known[base]:3;
+  if(sel.selectedIndex>=3)document.getElementById('adv-ai-base').value=base;
+  safeCheck('adv-ai-mode',cfg.ai_mode||false);toggleAISettings();onProviderChange();''',
+    '''  const oai=cfg.openai||{};
+  const base=oai.api_base??(oai.local?'':'https://api.openai.com');
+  const sel=document.getElementById('adv-ai-provider');
+  sel.value=oai.local?'local':(Array.from(sel.options).some(o=>o.value===base&&o.value!=='local')?base:'custom');
+  safeSet('adv-ai-base',base);safeSet('adv-ai-key',oai.api_key||'');
+  safeSet('adv-ai-model',oai.model||(oai.local?'':'gpt-4o-mini'));
+  safeCheck('adv-ai-mode',cfg.ai_mode||false);toggleAISettings();onProviderChange(false);
+  showSavedAIState(!!cfg.ai_mode);''',
+)
+replace_exact(
+    "AI form and status presentation",
+    "function onProviderChange(){const sel=document.getElementById('adv-ai-provider');const bf=document.getElementById('ai-base-field');const bi=document.getElementById('adv-ai-base');const mi=document.getElementById('adv-ai-model');const def={'https://api.openai.com':'gpt-4o-mini','https://api.deepseek.com':'deepseek-chat','https://api.siliconflow.cn':'deepseek-ai/DeepSeek-V3'};if(sel.value==='custom'){bf.style.display=''}else{bf.style.display='none';bi.value=sel.value;if(def[sel.value])mi.value=def[sel.value]}}",
+    '''function onProviderChange(change=true){
+  const provider=gv('adv-ai-provider');
+  const local=provider==='local';
+  const custom=provider==='custom';
+  const base=document.getElementById('adv-ai-base');
+  const key=document.getElementById('adv-ai-key');
+  document.getElementById('ai-base-field').style.display=local||custom?'':'none';
+  base.placeholder=local?'http://192.168.x.x:8080/v1':'https://example.com/v1';
+  key.placeholder=local?'可留空；服务要求鉴权时填写':'API Key';
+  if(!change)return;
+  const defaults={'https://api.openai.com':'gpt-4o-mini','https://api.deepseek.com':'deepseek-chat','https://api.siliconflow.cn':'deepseek-ai/DeepSeek-V3',local:'local'};
+  if(!local&&!custom)base.value=provider;
+  if(local)base.value=(cfg.openai?.local&&cfg.openai.api_base)||'';
+  if(defaults[provider])safeSet('adv-ai-model',defaults[provider]);
+  key.value='';
+}
+function showSavedAIState(enabled){
+  ++aiProbeGeneration;
+  showAlert(document.getElementById('ai-connection-status'),'warn',enabled?'AI 托管已启用，连接尚未检测':'AI 托管未开启');
+  document.getElementById('ai-check-btn').disabled=!enabled;
+}
+let aiProbeGeneration=0;
+function formAiSettings(){
+  const provider=gv('adv-ai-provider');
+  const local=provider==='local';
+  const custom=provider==='custom';
+  return {local:local,api_base:local||custom?gv('adv-ai-base'):provider,
+          model:gv('adv-ai-model'),api_key:gv('adv-ai-key')};
+}
+async function discoverAIModels(){
+  const box=document.getElementById('ai-connection-status');
+  const list=document.getElementById('ai-discover-results');
+  const button=document.getElementById('ai-discover-btn');
+  button.disabled=true;
+  list.innerHTML='';
+  showAlert(box,'warn','正在扫描局域网内的 OpenAI 兼容服务，最多十几秒…');
+  try{
+    const r=await fetch('/api/ai/discover',{method:'POST'});
+    if(!r.ok)throw Error();
+    const d=await r.json();
+    if(!d.ok){showAlert(box,'err',d.msg||'扫描失败');return;}
+    if(!d.found.length){
+      showAlert(box,'err','没有发现可用的模型服务（扫描了 '+d.hosts+' 个地址，用时 '+d.seconds+' 秒）');
+      return;
+    }
+    showAlert(box,'ok','发现 '+d.found.length+' 个模型服务，点一项自动填入');
+    d.found.forEach(function(item){
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='btn';
+      btn.textContent=item.base_url+' · '+item.models.join(', ');
+      btn.onclick=function(){applyDiscovered(item);};
+      list.appendChild(btn);
+    });
+  }catch(e){showAlert(box,'err','扫描请求失败，请查看加载项日志');}
+  finally{button.disabled=false;}
+}
+function applyDiscovered(item){
+  document.getElementById('adv-ai-provider').value='local';
+  onProviderChange(false);
+  safeSet('adv-ai-base',item.base_url);
+  safeSet('adv-ai-model',item.models[0]);
+  safeCheck('adv-ai-mode',true);
+  toggleAISettings();
+  showAlert(document.getElementById('ai-connection-status'),'ok',
+    '已填入 '+item.base_url+'（模型 '+item.models[0]+'），点保存后生效');
+}
+async function checkAIConnection(){
+  const generation=++aiProbeGeneration;
+  const box=document.getElementById('ai-connection-status');
+  const button=document.getElementById('ai-check-btn');
+  button.disabled=true;
+  showAlert(box,'warn','正在从加载项检测连接…');
+  try{
+    const r=await fetch('/api/ai/status',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({openai:formAiSettings(),ai_mode:document.getElementById('adv-ai-mode').checked})});
+    if(!r.ok)throw Error();
+    const d=await r.json();
+    if(generation!==aiProbeGeneration)return;
+    const messages={disabled:'AI 托管未开启',missing_config:'请填写 Base URL 和模型名',invalid_url:'Base URL 无效，请填写 HTTP(S) 接口根地址',loopback:'localhost 指向加载项容器，请填写模型电脑的局域网 IP',lan_address_required:'本地 AI 需要填写模型电脑的私有局域网 IP',missing_key:'此提供商需要 API Key',auth_error:'服务可达，但拒绝了鉴权，请核对 API Key',unreachable:'加载项无法连接模型服务，请核对 IP、监听地址、端口和防火墙',invalid_response:'服务未返回 OpenAI 兼容模型列表',model_not_found:'服务可达，但模型列表中没有已配置的模型',model_available:'服务可达，已找到模型（未运行推理）'};
+    const message=d.state==='http_error'?'模型接口返回 HTTP '+d.http_status:messages[d.state];
+    showAlert(box,d.state==='model_available'?'ok':d.state==='disabled'?'warn':'err',message||'无法识别的连接状态');
+  }catch(e){if(generation===aiProbeGeneration)showAlert(box,'err','无法读取加载项的 AI 连接状态');}
+  finally{if(generation===aiProbeGeneration)button.disabled=!cfg.ai_mode;}
+}''',
+)
+replace_exact(
+    "save AI provider mode and refresh status",
+    "async function saveAdvanced(){cfg.poll_interval_seconds=parseInt(gv('adv-interval'))||2;cfg.ai_mode=document.getElementById('adv-ai-mode').checked;cfg.openai={api_base:gv('adv-ai-base')||'https://api.openai.com',api_key:gv('adv-ai-key'),model:gv('adv-ai-model')||'gpt-4o-mini'};await saveCfg('adv')}",
+    '''async function saveAdvanced(){
+  const previous={poll_interval_seconds:cfg.poll_interval_seconds,ai_mode:cfg.ai_mode,openai:cfg.openai};
+  const provider=gv('adv-ai-provider');
+  const local=provider==='local';
+  const custom=provider==='custom';
+  cfg.poll_interval_seconds=parseInt(gv('adv-interval'))||2;
+  cfg.ai_mode=document.getElementById('adv-ai-mode').checked;
+  cfg.openai={local:local,api_base:local||custom?gv('adv-ai-base'):provider,api_key:gv('adv-ai-key'),model:gv('adv-ai-model')};
+  if(!await saveCfg('adv')){Object.assign(cfg,previous);return;}
+  if(cfg.openai.api_key && cfg.openai.api_key!=='••••••••'){
+    cfg.openai.api_key='••••••••';safeSet('adv-ai-key',cfg.openai.api_key);
+  }
+  showSavedAIState(cfg.ai_mode);
+  if(cfg.ai_mode)await checkAIConnection();
+}''',
+)
+
 path.write_text(html, encoding="utf-8")
 print("Patched web/index.html with HA entity dropdowns")
 print("Patched web/index.html with ingress-safe fetch, clear-login button and rule edit guards")

@@ -85,6 +85,7 @@ WANTED_FUNCS = [
     "_renewal_backoff_seconds",
     "_credential_fingerprint",
     "_wait_for_relogin",
+    "_notify_login_down",
     "_refresh_interval_seconds",
     "_token_age_seconds",
     "_poll_targets",
@@ -96,6 +97,8 @@ WANTED_FUNCS = [
     "_enforce_access_control",
     "post_config",
     "bridge_loop",
+    "_ai_enabled",
+    "_ai_connection",
     "_plausible_credential",
     "_adopt_login_identity",
     "_login_device_id",
@@ -109,6 +112,8 @@ WANTED_FUNCS = [
 ]
 nodes = {}
 for node in tree.body:
+    if isinstance(node, ast.AsyncFunctionDef) and node.name == "_notify_login_down":
+        WANTED_FUNCS.append(node.name)
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in WANTED_FUNCS:
         nodes[node.name] = node
 missing = [name for name in WANTED_FUNCS if name not in nodes]
@@ -761,7 +766,8 @@ def scenario_scheduled_rule_never_executes_now(root: Path):
 def scenario_schedule_ai_fallback_keeps_time(root: Path):
     harness = Harness(root)
     harness.cfg["ai_mode"] = True
-    harness.cfg["openai"] = {"api_key": "synthetic-key"}
+    harness.cfg["openai"] = {"local": True, "api_base": "http://192.168.1.20:8080/v1",
+                             "model": "local", "api_key": ""}
     harness.write_token({"userId": "user-1", "passToken": "pass-1",
                          "deviceId": "account-device", "micoapi": ["s", "valid-service"],
                          "issued_at": int(time.time())})
@@ -784,7 +790,7 @@ def scenario_schedule_ai_fallback_keeps_time(root: Path):
     harness.namespace["asyncio"].sleep = stop
     harness.run()
     assert len(scheduled) == 1 and not FakeHAClient.calls, (scheduled, harness.log.messages)
-    return "valid AI schedule fallback remains available without permitting immediate actions"
+    return "keyless LAN AI is reachable from the voice fallback without permitting immediate actions"
 
 
 def scenario_live_ticket_switch(root: Path):

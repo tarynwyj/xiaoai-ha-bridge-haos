@@ -620,6 +620,56 @@ def main() -> int:
                          "已清除登录凭据" in scope_notice(page), scope_notice(page))
             result.eq("clear: the page was not reloaded", page.url, url)
 
+            # The advanced form saves the LAN provider before checking its model.
+            probes = []
+            probe_result = {"state": "model_available"}
+
+            def ai_probe(route):
+                body = route.request.post_data_json if route.request.post_data else None
+                probes.append((route.request.method, route.request.headers, body))
+                route.fulfill(json=probe_result)
+
+            page.route("**/api/ai/status", ai_probe)
+            page.click('.sidebar-item[data-page="advanced"]')
+            page.wait_for_selector('#ai-connection-status:text("AI 托管未开启")')
+            page.click('label.switch-label:has(#adv-ai-mode) .switch-track')
+            page.select_option("#adv-ai-provider", "local")
+            page.fill("#adv-ai-base", "http://192.168.1.20:8080/v1")
+            page.fill("#adv-ai-model", "custom-local")
+            page.click('button[onclick="saveAdvanced()"]')
+            page.wait_for_selector('#ai-connection-status:text("已找到模型")')
+            result.eq("AI: exact local settings saved before the probe",
+                      posted[-1]["config"]["openai"],
+                      {"local": True, "api_base": "http://192.168.1.20:8080/v1",
+                       "model": "custom-local", "api_key": ""})
+            result.eq("AI: probe uses authenticated panel POST", (probes[-1][0],
+                      probes[-1][1].get("x-requested-with")), ("POST", "xiaoai-bridge"))
+            result.eq("AI: the probe carries the form values",
+                      probes[-1][2]["openai"]["api_base"], "http://192.168.1.20:8080/v1")
+            probe_result["state"] = "unreachable"
+            page.click("#ai-check-btn")
+            page.wait_for_selector('#ai-connection-status:text("无法连接模型服务")')
+
+            # Auto-detection fills the form from what the bridge actually found.
+            page.route("**/api/ai/discover", lambda route: route.fulfill(json={
+                "ok": True, "hosts": 254, "seconds": 0.4,
+                "found": [{"base_url": "http://192.168.1.20:8091/v1",
+                           "host": "192.168.1.20", "port": 8091, "models": ["local"]}]}))
+            page.click("#ai-discover-btn")
+            page.wait_for_selector('#ai-discover-results button:has-text("192.168.1.20:8091")')
+            page.click("#ai-discover-results button")
+            result.eq("AI: discovery fills the base url",
+                      page.input_value("#adv-ai-base"), "http://192.168.1.20:8091/v1")
+            result.eq("AI: discovery fills the model",
+                      page.input_value("#adv-ai-model"), "local")
+            result.eq("AI: discovery switches the provider to LAN",
+                      page.eval_on_selector("#adv-ai-provider", "el => el.value"), "local")
+
+            page.reload()
+            page.click('.sidebar-item[data-page="advanced"]')
+            page.wait_for_selector('#ai-connection-status:text("尚未检测")')
+            result.eq("AI: the saved model name survives reload",
+                      page.input_value("#adv-ai-model"), "custom-local")
             result.check("the page logged no error", not errors, "; ".join(errors[:3]))
             browser.close()
     finally:

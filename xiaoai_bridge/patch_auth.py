@@ -7999,6 +7999,321 @@ replace_exact(
                 log.warning("未发现小爱音箱设备")''',
 )
 
+# Use the same configuration and URL normalization for the health check and
+# for actual inference. Only the explicit LAN provider may omit a key.
+# Appended at the end of the module: these helpers resolve their names at call
+# time, and appending keeps the edit clear of the renewal code that hotfixes
+# rewrite on top of the released tag.
+_AI_HELPERS = '''import socket
+
+
+def _ai_connection(cfg, settings=None):
+    from ipaddress import ip_address, ip_network
+    from urllib.parse import urlsplit, urlunsplit
+
+    if settings is None:
+        settings = cfg.get("openai")
+    settings = settings if isinstance(settings, dict) else {}
+    local = settings.get("local") is True
+    key = str(settings.get("api_key") or "").strip()
+    model = str(settings.get("model") or ("" if local else "gpt-4o-mini")).strip()
+    raw = str(settings.get("api_base", "" if local else "https://api.openai.com") or "").strip()
+    if not raw or not model:
+        return "missing_config", "", model, key
+    try:
+        url = urlsplit(raw)
+        host = url.hostname
+        port = url.port
+        if (url.scheme not in ("http", "https") or not host or url.username is not None
+                or url.password is not None or url.query or url.fragment or port == 0
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw)
+                or chr(92) in raw or "%" in host):
+            return "invalid_url", "", model, key
+        try:
+            address = ip_address(host)
+        except ValueError:
+            address = None
+        if host.rstrip(".") == "localhost" or (address and address.is_loopback):
+            return "loopback", "", model, key
+        if local and not (address and any(address in ip_network(net) for net in
+                         ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))):
+            return "lan_address_required", "", model, key
+        path = url.path.rstrip("/")
+        if path.endswith("/chat/completions"):
+            return "invalid_url", "", model, key
+        if not path.endswith("/v1"):
+            path += "/v1"
+        base = urlunsplit((url.scheme, url.netloc, path, "", ""))
+    except ValueError:
+        return "invalid_url", "", model, key
+    if not local and not key:
+        return "missing_key", base, model, key
+    return "configured", base, model, key
+
+
+def _ai_enabled(cfg):
+    return bool(cfg.get("ai_mode")) and _ai_connection(cfg)[0] == "configured"
+
+
+class AiProbeRequest(BaseModel):
+    """Optional unsaved form values, so the panel can test before saving."""
+
+    openai: dict | None = None
+    ai_mode: bool | None = None
+
+
+def _ai_probe_settings(req):
+    cfg = load_config()
+    saved = cfg.get("openai") if isinstance(cfg.get("openai"), dict) else {}
+    merged = dict(saved)
+    enabled = bool(cfg.get("ai_mode"))
+    if req is None:
+        return {"ai_mode": enabled, "openai": merged}
+    incoming = req.openai if isinstance(req.openai, dict) else None
+    if incoming is not None:
+        merged.update(incoming)
+        same_endpoint = (merged.get("api_base") == saved.get("api_base")
+                         and (merged.get("local") is True) == (saved.get("local") is True))
+        if merged.get("api_key") in (None, "", MASKED_VALUE):
+            # A blank or masked key only reuses the stored one on the same endpoint.
+            merged["api_key"] = saved.get("api_key", "") if same_endpoint else ""
+    if req.ai_mode is not None:
+        enabled = bool(req.ai_mode)
+    return {"ai_mode": enabled, "openai": merged}
+
+
+async def _ai_probe(base, model, key):
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(base + "/models", headers=headers, allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=4)) as response:
+                if response.status in (401, 403):
+                    return {"state": "auth_error"}
+                if response.status != 200:
+                    return {"state": "http_error", "http_status": response.status}
+                payload = await response.json(content_type=None)
+                models = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(models, list):
+                    return {"state": "invalid_response"}
+                if not any(isinstance(item, dict) and item.get("id") == model for item in models):
+                    return {"state": "model_not_found"}
+                return {"state": "model_available"}
+    except (aiohttp.ContentTypeError, ValueError):
+        return {"state": "invalid_response"}
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return {"state": "unreachable"}
+
+
+@app.post("/api/ai/status")
+async def check_ai_status(req: AiProbeRequest | None = None):
+    cfg = _ai_probe_settings(req)
+    if not cfg["ai_mode"]:
+        return {"state": "disabled"}
+    state, base, model, key = _ai_connection(cfg)
+    if state != "configured":
+        return {"state": state}
+    return await _ai_probe(base, model, key)
+
+
+# The add-on sits on a 172.30.x docker bridge, so its own address never reveals
+# the home LAN. The scan range therefore comes from the caller (the browser that
+# clicked the button), the saved endpoint, or the Home Assistant address.
+_AI_SCAN_PORTS = (8091, 8080, 8000, 8001, 1234, 11434, 5000, 5001)
+
+
+def _ai_private_subnets(*addresses):
+    from ipaddress import ip_address, ip_network
+
+    subnets = []
+    for raw in addresses:
+        try:
+            address = ip_address(str(raw or "").strip())
+        except ValueError:
+            continue
+        if address.is_loopback or address.is_link_local or not address.is_private:
+            continue
+        if str(address).startswith("172.30."):
+            # Supervisor's own docker bridges, never the user's LAN.
+            continue
+        network = ip_network(f"{address}/24", strict=False)
+        if network not in subnets:
+            subnets.append(network)
+    return subnets[:2]
+
+
+def _ai_scan_hosts(cfg, *hints):
+    from urllib.parse import urlsplit
+
+    saved = str((cfg.get("openai") or {}).get("api_base") or "")
+    ha_url = str((cfg.get("homeassistant") or {}).get("url") or "")
+    candidates = list(hints)
+    candidates.append(urlsplit(saved).hostname if saved else "")
+    ha_host = urlsplit(ha_url).hostname or ""
+    candidates.append(ha_host)
+    if ha_host:
+        try:
+            candidates.append(socket.gethostbyname(ha_host))
+        except OSError:
+            pass
+    return [str(item) for network in _ai_private_subnets(*candidates)
+            for item in network.hosts()]
+
+
+@app.post("/api/ai/discover")
+async def discover_ai_models(request: Request):
+    cfg = load_config()
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    caller = request.client.host if request.client else ""
+    hosts = _ai_scan_hosts(cfg, forwarded, caller)
+    if not hosts:
+        return {"ok": False,
+                "msg": "无法从当前访问地址确定局域网网段；请用局域网内的浏览器打开面板，或先填写一次模型地址"}
+    started = time.monotonic()
+    found = []
+    gate = asyncio.Semaphore(128)
+
+    async def reachable(host, port):
+        async with gate:
+            try:
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port), timeout=0.4)
+            except (OSError, asyncio.TimeoutError):
+                return False
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return True
+
+    async def probe(session, host, port):
+        if not await reachable(host, port):
+            return
+        base = f"http://{host}:{port}/v1"
+        try:
+            async with session.get(base + "/models", allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=2)) as response:
+                if response.status != 200:
+                    return
+                payload = await response.json(content_type=None)
+        except Exception:
+            return
+        models = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(models, list):
+            return
+        ids = [str(item.get("id")) for item in models
+               if isinstance(item, dict) and item.get("id")]
+        if ids:
+            found.append({"base_url": base, "host": host, "port": port, "models": ids})
+
+    async with aiohttp.ClientSession() as session:
+        for ports in ((8091, 8080), _AI_SCAN_PORTS):
+            if found:
+                break
+            await asyncio.gather(*(probe(session, host, port)
+                                   for host in hosts for port in ports))
+    return {"ok": True, "found": found, "hosts": len(hosts),
+            "seconds": round(time.monotonic() - started, 1)}'''
+source += "\n\n" + _AI_HELPERS + "\n\n"
+replace_exact(
+    "AI fallback in the voice decision path",
+    'if not action and cfg.get("ai_mode") and cfg.get("openai", {}).get("api_key"):',
+    'if not action and _ai_enabled(load_config()):',
+)
+replace_exact(
+    "AI fallback in rule testing",
+    'if cfg.get("ai_mode") and cfg.get("openai", {}).get("api_key"):',
+    'if _ai_enabled(cfg):',
+)
+replace_exact(
+    "model inference uses validated settings",
+    '''    oai_cfg = cfg.get("openai", {})
+    api_key = oai_cfg.get("api_key", "")
+    if not api_key:
+        return None''',
+    '''    state, api_base, model, api_key = _ai_connection(cfg)
+    if not cfg.get("ai_mode") or state != "configured":
+        return None''',
+)
+replace_exact(
+    "use the model from shared connection settings",
+    '    model = oai_cfg.get("model", "gpt-4o-mini")\n',
+    '',
+)
+replace_exact(
+    "AI requests use the normalized URL exactly once and never follow redirects",
+    '''        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        api_base = oai_cfg.get("api_base", "https://api.openai.com").rstrip("/")
+        async with aiohttp.ClientSession() as s:
+            async with s.post(f"{api_base}/v1/chat/completions",
+                              json=payload, headers=headers,
+                              timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    body = await r.text()
+                    log.warning("AI API 返回 %s: %s", r.status, body[:300])
+                    return None
+                data = await r.json()''',
+    '''        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        # 本地模型常先写一段分析再下结论，800 token 内可能连 JSON 都没写到。
+        # 先要 JSON 语法约束（llama-server / OpenAI 兼容服务都支持），服务端
+        # 不认这个字段时再退回纯文本；请求地址只出现一次，不跟随重定向。
+        if local_service:
+            payload["max_tokens"] = 1200
+        attempts = [dict(payload, response_format={"type": "json_object"})] \
+            if local_service else []
+        attempts.append(payload)
+        data = None
+        for body in attempts:
+            async with aiohttp.ClientSession() as s:
+                async with s.post(f"{api_base}/chat/completions", json=body, headers=headers,
+                                  allow_redirects=False,
+                                  timeout=aiohttp.ClientTimeout(total=ai_timeout)) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        break
+                    log.warning("AI API 返回 HTTP %s", r.status)
+        if data is None:
+            return None''',
+)
+replace_exact(
+    "a local model gets a longer budget than a hosted one",
+    '''    state, api_base, model, api_key = _ai_connection(cfg)
+    if not cfg.get("ai_mode") or state != "configured":
+        return None''',
+    '''    state, api_base, model, api_key = _ai_connection(cfg)
+    if not cfg.get("ai_mode") or state != "configured":
+        return None
+    # A LAN model pre-fills a long prompt on the user's own GPU; 15s used to cut
+    # it off mid-answer and surface as an empty "AI 解析失败".
+    local_service = (cfg.get("openai") or {}).get("local") is True
+    ai_timeout = 90 if local_service else 20''',
+)
+replace_exact(
+    "name the failure instead of an empty message",
+    '''        log.warning("AI 解析失败: %s, content was: %s", e, content[:200] if 'content' in dir() else 'N/A')''',
+    '''        reason = "请求超时" if isinstance(e, asyncio.TimeoutError) else (str(e) or type(e).__name__)
+        log.warning("AI 解析失败: %s, content was: %s", reason,
+                    content[:200] if 'content' in dir() else 'N/A')''',
+)
+replace_exact(
+    "bind the saved AI key to its endpoint, including partial legacy saves",
+    '''    if cfg.get("openai", {}).get("api_key") == masked:
+        cfg["openai"]["api_key"] = existing.get("openai", {}).get("api_key", "")''',
+    '''    if "openai" in incoming and not isinstance(cfg.get("openai"), dict):
+        return JSONResponse({"ok": False, "msg": "AI 配置必须是对象"}, status_code=422)
+    if isinstance(incoming.get("openai"), dict) and (section is None or section == "adv"):
+        new_ai = cfg["openai"]
+        old_ai = existing.get("openai") or {}
+        same_endpoint = (new_ai.get("api_base") == old_ai.get("api_base")
+                         and (new_ai.get("local") is True) == (old_ai.get("local") is True))
+        submitted_key = incoming["openai"].get("api_key")
+        if submitted_key is None or submitted_key == masked:
+            new_ai["api_key"] = old_ai.get("api_key", "") if same_endpoint else ""''',
+)
+
 import ast
 _tree = ast.parse(source)
 # The container executes `python bridge.py`. The upstream blocking server entry

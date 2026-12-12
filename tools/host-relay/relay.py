@@ -18,10 +18,11 @@ import asyncio
 import errno
 import socket
 import sys
+from pathlib import Path
 
 UPSTREAM = ("127.0.0.1", 8080)
 DEFAULT_PORT = 8091
-DEFAULT_ALLOW = ("192.168.31.64",)
+ALLOW_FILE = "relay.allow"
 BUFFER = 65536
 HEAD_LIMIT = 32768
 IDLE_SECONDS = 300
@@ -41,6 +42,24 @@ def _port_in_use(port: int) -> bool:
 
 def _allowed(peer: str, allow: tuple[str, ...]) -> bool:
     return peer.startswith("127.") or peer in allow
+
+
+def _load_allow(here: Path, cli_value: str) -> tuple[str, ...]:
+    """Peers allowed in, from --allow or a relay.allow file beside the script.
+
+    The file keeps machine addresses out of version control: the shipped copy
+    carries no LAN address, the machine that runs it keeps one line in
+    relay.allow.
+    """
+    raw = [part.strip() for part in (cli_value or "").replace(";", ",").split(",")]
+    raw = [part for part in raw if part]
+    if not raw:
+        candidate = here / ALLOW_FILE
+        if candidate.exists():
+            text = candidate.read_text(encoding="utf-8", errors="replace")
+            raw = [line.strip() for line in text.replace(",", "\n").splitlines()]
+            raw = [line for line in raw if line and not line.startswith("#")]
+    return tuple(raw)
 
 
 def _rewrite_head(head: bytes) -> bytes:
@@ -134,10 +153,13 @@ async def serve(port: int, allow: tuple[str, ...]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="LAN relay for llama-server")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--allow", default=",".join(DEFAULT_ALLOW),
-                        help="comma separated peer IPs allowed to connect")
+    parser.add_argument("--allow", default="",
+                        help="comma separated peer IPs; falls back to relay.allow")
     args = parser.parse_args()
-    allow = tuple(part.strip() for part in args.allow.split(",") if part.strip())
+    allow = _load_allow(Path(__file__).resolve().parent, args.allow)
+    if not allow:
+        print("no peer allow-list: only 127.* may connect "
+              "(pass --allow or create %s)" % ALLOW_FILE, file=sys.stderr)
     if _port_in_use(args.port):
         print("port %d is already served; nothing to do" % args.port)
         return 0

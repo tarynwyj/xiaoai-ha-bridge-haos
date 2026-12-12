@@ -19,6 +19,10 @@
 2. **Home Assistant**：填地址（例如 `http://homeassistant.local:8123`）和长期访问令牌
    （HA 左下角头像 → 个人资料 → 长期访问令牌），点「测试」，连接成功后点「保存」
    （只测试不会保存）。
+   可选：在 `config/config.yaml` 的 `homeassistant` 段加 `notify_entity`（HA 通知服务名，
+   例如 `mobile_app_aki_de_iphone15promax`），小米登录失效时除面板与侧边栏外还会推送
+   到该服务。服务名不是实体名：到 HA 开发者工具 → 服务 → `notify` 域查看实际的服务名
+   （去掉 `notify.` 前缀），通常是 `mobile_app_<设备名>`；留空则只在面板和侧边栏提示。
 3. **意图规则**：新增规则，填触发语句、选设备类型与操作、勾选目标设备，点这条的「保存」，
    然后回仪表盘点「启动」。
 

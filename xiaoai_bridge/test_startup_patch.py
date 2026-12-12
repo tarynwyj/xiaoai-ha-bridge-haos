@@ -85,6 +85,7 @@ WANTED_FUNCS = [
     "_renewal_backoff_seconds",
     "_credential_fingerprint",
     "_wait_for_relogin",
+    "_notify_login_down",
     "_refresh_interval_seconds",
     "_token_age_seconds",
     "_poll_targets",

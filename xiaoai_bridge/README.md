@@ -33,4 +33,5 @@ Home Assistant OS（带 Supervisor）、`amd64` 架构、小米账号、至少�
 - 版本变更：[CHANGELOG](CHANGELOG.md)
 - 项目主页与开发说明：[README](../README.md)、[DEVELOPMENT](../DEVELOPMENT.md)
 
-核心桥接逻辑来自 [chenshuhe/xiaoai-ha-bridge](https://github.com/chenshuhe/xiaoai-ha-bridge)。
+核心桥接逻辑来自 [chenshuhe/xiaoai-ha-bridge](https://github.com/chenshuhe/xiaoai-ha-bridge)（MIT）。
+原创部分采用自定义非商业许可：非商业使用免费，商业使用须授权，禁止 AI 训练与抓取，详见仓库 LICENSE。

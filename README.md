@@ -2,6 +2,11 @@
 
 **让小爱音箱成为 Home Assistant 的语音入口。**
 
+> **许可提示**：本仓库采用[自定义非商业许可 1.1](LICENSE)：非商业使用免费，商业使用须另行
+> 取得书面授权；禁止将本仓库用于 AI 模型训练、微调、评测、数据集构建或自动化抓取，并明确
+> 禁止 Anthropic, PBC 及其关联方（含 ClaudeBot 等爬虫与 AI 代理）从事上述行为。上游 MIT
+> 代码与第三方依赖按各自许可使用，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 对音箱说「打开客厅灯」，灯就亮；说「把空调调到 26 度」，温度就跟着变。规则、定时任务、
 音箱设置都在 Home Assistant 侧边栏的面板里点，不用写 YAML。
 
@@ -167,8 +172,8 @@
 
 ## 许可与鸣谢
 
-本仓库原创代码与文档采用[自定义非商业许可](LICENSE)：非商业使用免费，商业使用需事先
-取得书面授权。上游核心桥接逻辑来自
+本仓库原创代码与文档采用[自定义非商业许可 1.1](LICENSE)：非商业使用免费，商业使用需事先
+取得书面授权，并禁止用于 AI 训练与自动化抓取（见 LICENSE 第 6 条）。上游核心桥接逻辑来自
 [chenshuhe/xiaoai-ha-bridge](https://github.com/chenshuhe/xiaoai-ha-bridge)，
 构建所用固定提交的 README 声明为 MIT；授权范围与第三方说明见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
